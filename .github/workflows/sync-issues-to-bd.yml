@@ -1,0 +1,73 @@
+name: Sync GitHub Issues to bd
+
+on:
+  issues:
+    types: [opened, edited, closed, reopened]
+
+env:
+  BD_VERSION: "0.47.1"
+
+jobs:
+  sync-to-bd:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Cache bd binary
+        id: cache-bd
+        uses: actions/cache@v4
+        with:
+          path: ~/.local/bin/bd
+          key: bd-${{ env.BD_VERSION }}-linux-amd64
+
+      - name: Install bd
+        if: steps.cache-bd.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p ~/.local/bin
+          curl -fsSL "https://github.com/steveyegge/beads/releases/download/v${BD_VERSION}/beads_${BD_VERSION}_linux_amd64.tar.gz" \
+            | tar -xz -C ~/.local/bin bd
+          chmod +x ~/.local/bin/bd
+
+      - name: Add bd to PATH
+        run: echo "$HOME/.local/bin" >> $GITHUB_PATH
+
+      - name: Sync issue to bd
+        env:
+          ISSUE_TITLE: ${{ github.event.issue.title }}
+          ISSUE_BODY: ${{ github.event.issue.body }}
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+          ISSUE_STATE: ${{ github.event.issue.state }}
+        run: |
+          # Map GitHub state to bd status
+          BD_STATUS="open"
+          [ "$ISSUE_STATE" = "closed" ] && BD_STATUS="closed"
+
+          # Generate bd-compatible ID from issue number
+          ISSUE_HASH=$(echo -n "github-issue-${ISSUE_NUMBER}" | md5sum | cut -c1-6)
+          ISSUE_ID="ceir-os-${ISSUE_HASH}"
+
+          # Create JSONL file (compact, one line) with proper escaping via jq
+          jq -cn \
+            --arg id "$ISSUE_ID" \
+            --arg ref "github#${ISSUE_NUMBER}" \
+            --arg title "$ISSUE_TITLE" \
+            --arg body "$ISSUE_BODY" \
+            --arg status "$BD_STATUS" \
+            '{id: $id, external_ref: $ref, title: $title, description: $body, status: $status}' \
+          > /tmp/issue.jsonl
+
+          echo "Generated JSON:"
+          cat /tmp/issue.jsonl
+
+          # Import to bd
+          bd import --no-daemon -i /tmp/issue.jsonl
+
+      - name: Commit bd changes
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add .beads/
+          git diff --staged --quiet || git commit -m "sync: GitHub issue #${{ github.event.issue.number }}"
+          git push

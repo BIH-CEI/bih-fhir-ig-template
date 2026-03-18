@@ -1,0 +1,43 @@
+name: Sync bd to GitHub Issues
+
+on:
+  push:
+    paths:
+      - '.beads/issues.jsonl'
+
+jobs:
+  sync-to-github:
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Sync closed beads to GitHub
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # Read issues.jsonl and find closed beads with GitHub refs
+          if [ ! -f .beads/issues.jsonl ]; then
+            echo "No issues.jsonl found"
+            exit 0
+          fi
+
+          # Process each line
+          while IFS= read -r line; do
+            # Skip empty lines
+            [ -z "$line" ] && continue
+
+            # Extract fields
+            STATUS=$(echo "$line" | jq -r '.status // empty')
+            EXTERNAL_REF=$(echo "$line" | jq -r '.external_ref // empty')
+
+            # Check if it's a closed bead with a GitHub reference
+            if [ "$STATUS" = "closed" ] && [[ "$EXTERNAL_REF" == github#* ]]; then
+              ISSUE_NUM="${EXTERNAL_REF#github#}"
+              echo "Closing GitHub issue #$ISSUE_NUM"
+
+              # Close the issue (idempotent - already closed is fine)
+              gh issue close "$ISSUE_NUM" --comment "Closed via beads sync" 2>/dev/null || true
+            fi
+          done < .beads/issues.jsonl

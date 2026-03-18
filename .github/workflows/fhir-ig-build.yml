@@ -1,0 +1,392 @@
+# =============================================================================
+# FHIR Implementation Guide – Build & Publish
+# =============================================================================
+#
+# Workflow für FHIR Implementation Guides (.fsh-basiert):
+#   1. Kompiliert .fsh-Dateien mit SUSHI (FSH → FHIR JSON)
+#   2. Baut den vollständigen IG mit dem HL7 IG Publisher
+#   3. Veröffentlicht das Ergebnis auf GitHub Pages
+#   4. Kommentiert offene Pull Requests mit der Vorschau-URL
+#
+# Deployment-Strategie auf GitHub Pages:
+#   - main/master → Root (https://<org>.github.io/<repo>/)
+#   - Feature-Branches → Unterverzeichnis (https://<org>.github.io/<repo>/<branch>/)
+#
+# Verwendung in anderen Repos der Organisation:
+#   Diese Datei nach .github/workflows/ kopieren.
+#   Voraussetzungen im Repo:
+#     - sushi-config.yaml (SUSHI-Konfiguration)
+#     - ig.ini (IG Publisher-Konfiguration)
+#     - input/fsh/*.fsh (FSH-Definitionen)
+#
+# Optionaler Terminologie-Proxy:
+#   Wenn die Secrets CDS_DEV_CLIENT_CERT, CDS_DEV_CLIENT_KEY und
+#   CDS_DEV_CLIENT_CERT_PASSWORD hinterlegt sind, wird ein lokaler
+#   NGINX-Proxy für den Terminologie-Server gestartet.
+#   Ohne diese Secrets nutzt der IG Publisher tx.fhir.org.
+#
+# Basiert auf: github.com/medizininformatik-initiative/kerndatensatz-basis
+# =============================================================================
+
+name: FHIR IG Build & Publish
+
+# -----------------------------------------------------------------------------
+# Trigger
+# -----------------------------------------------------------------------------
+on:
+  # Jeder Push auf jeden Branch löst einen Build aus
+  push:
+    branches:
+      - '**'
+
+  # Pull Requests werden ebenfalls gebaut (ohne Deployment)
+  pull_request:
+
+  # Manuelles Auslösen über die GitHub UI
+  workflow_dispatch:
+
+# -----------------------------------------------------------------------------
+# Berechtigungen für das GITHUB_TOKEN
+# -----------------------------------------------------------------------------
+permissions:
+  contents: write       # Für gh-pages Push
+  actions: write        # Für Workflow-Artefakte
+  issues: write         # Für PR-Kommentare
+  pull-requests: write  # Für PR-Kommentare
+
+jobs:
+  build:
+    name: SUSHI + IG Publisher
+    runs-on: ubuntu-latest
+
+    steps:
+      # -----------------------------------------------------------------------
+      # 1. Repository auschecken
+      # -----------------------------------------------------------------------
+      - name: Repository auschecken
+        uses: actions/checkout@v4
+
+      # -----------------------------------------------------------------------
+      # 2. Graphviz installieren
+      #    Wird für PlantUML-Diagramme im IG Publisher benötigt.
+      #    Der dot-Binary wird später per Volume-Mount in den Container gegeben.
+      # -----------------------------------------------------------------------
+      - name: Graphviz installieren
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y graphviz
+
+      # -----------------------------------------------------------------------
+      # 3. (Optional) Terminologie-Proxy einrichten
+      #    Nur aktiv wenn das Secret CDS_DEV_CLIENT_CERT hinterlegt ist.
+      #    Stellt einen lokalen NGINX-Proxy bereit, der Client-Zertifikate
+      #    für den Terminologie-Server (z.B. CDS) handhabt.
+      #
+      #    Benötigte Secrets:
+      #      CDS_DEV_CLIENT_CERT          – Base64-codiertes Client-Zertifikat
+      #      CDS_DEV_CLIENT_KEY           – Base64-codierter Private Key
+      #      CDS_DEV_CLIENT_CERT_PASSWORD – Passwort für den Private Key
+      # -----------------------------------------------------------------------
+      - name: Terminologie-Proxy konfigurieren
+        if: env.HAS_TX_CERTS == 'true'
+        shell: bash
+        env:
+          HAS_TX_CERTS: ${{ secrets.CDS_DEV_CLIENT_CERT != '' }}
+          CDS_DEV_CLIENT_CERT: ${{ secrets.CDS_DEV_CLIENT_CERT }}
+          CDS_DEV_CLIENT_KEY: ${{ secrets.CDS_DEV_CLIENT_KEY }}
+          CDS_DEV_CLIENT_CERT_PASSWORD: ${{ secrets.CDS_DEV_CLIENT_CERT_PASSWORD }}
+        run: |
+          mkdir -p nginx/certs
+
+          # NGINX-Konfiguration herunterladen
+          curl -sSL -o nginx/nginx.conf \
+            https://raw.githubusercontent.com/medizininformatik-initiative/kerndatensatz-meta/refs/heads/master/.github/workflows/nginx.conf
+
+          # Zertifikat und Key dekodieren
+          echo "$CDS_DEV_CLIENT_CERT" | base64 -d > nginx/certs/client-cert.pem
+          echo "$CDS_DEV_CLIENT_KEY"  | base64 -d > nginx/certs/client-key-encrypted.key
+
+          # Private Key entschlüsseln
+          openssl rsa \
+            -in nginx/certs/client-key-encrypted.key \
+            -out nginx/certs/client-key.key \
+            -passin env:CDS_DEV_CLIENT_CERT_PASSWORD
+
+      - name: Terminologie-Proxy starten
+        if: env.HAS_TX_CERTS == 'true'
+        env:
+          HAS_TX_CERTS: ${{ secrets.CDS_DEV_CLIENT_CERT != '' }}
+        run: |
+          docker run -d --name nginx-proxy \
+            -v "$PWD/nginx/nginx.conf:/etc/nginx/nginx.conf:ro" \
+            -v "$PWD/nginx/certs:/etc/nginx/certs:ro" \
+            -p 8090:80 \
+            nginx:alpine
+
+          # Warten bis NGINX antwortet (max. 20 Sekunden)
+          for i in {1..10}; do
+            if curl --head --silent --fail http://localhost:8090; then
+              echo "NGINX-Proxy ist bereit."
+              break
+            fi
+            echo "Warte auf NGINX... (Versuch $i/10)"
+            sleep 2
+            if [ $i -eq 10 ]; then
+              echo "NGINX antwortet nicht nach 10 Versuchen."
+              docker logs nginx-proxy
+              exit 1
+            fi
+          done
+
+      # -----------------------------------------------------------------------
+      # 4. SUSHI ausführen
+      #    Kompiliert .fsh-Dateien zu FHIR JSON-Ressourcen (fsh-generated/).
+      #    Verwendet ein Docker-Image das SUSHI + IG Publisher enthält.
+      #    Graphviz (dot) wird per Volume-Mount in den Container gemountet.
+      # -----------------------------------------------------------------------
+      - name: SUSHI ausführen
+        run: |
+          docker run --rm --network host \
+            -v "$PWD:/workspace" \
+            -v /usr/bin/dot:/usr/local/bin/dot:ro \
+            -v /usr/lib/x86_64-linux-gnu:/usr/host/lib:ro \
+            -e LD_LIBRARY_PATH="/usr/host/lib:$LD_LIBRARY_PATH" \
+            -w /workspace \
+            ghcr.io/gefyra/ig-publisher-with-snapshot-support:latest \
+            sushi .
+
+      # -----------------------------------------------------------------------
+      # 5. IG Publisher ausführen
+      #    Baut den vollständigen Implementation Guide (HTML, Validierung, QA).
+      #      -ig ig.ini  = IG-Konfiguration im Root
+      #      -tx <url>   = Terminologie-Server
+      #
+      #    TX-Server-Logik:
+      #      - Mit Proxy-Secrets → lokaler NGINX auf Port 8090
+      #      - Ohne Secrets → tx.fhir.org (HL7-Standard)
+      #
+      #    Der Build gilt als erfolgreich wenn output/ Inhalte enthält.
+      #    (Jekyll-Fehler werden toleriert, der HTML-Content ist das Wesentliche)
+      # -----------------------------------------------------------------------
+      - name: IG Publisher ausführen
+        env:
+          HAS_TX_CERTS: ${{ secrets.CDS_DEV_CLIENT_CERT != '' }}
+        run: |
+          # TX-Server: lokaler Proxy oder HL7 Standard
+          if [ "$HAS_TX_CERTS" = "true" ]; then
+            TX_SERVER="http://127.0.0.1:8090/fhir"
+          else
+            TX_SERVER="http://tx.fhir.org"
+          fi
+
+          docker run --rm --network host \
+            -v "$PWD:/workspace" \
+            -v /usr/bin/dot:/usr/local/bin/dot:ro \
+            -v /usr/lib/x86_64-linux-gnu:/usr/host/lib:ro \
+            -e LD_LIBRARY_PATH="/usr/host/lib:$LD_LIBRARY_PATH" \
+            -w /workspace \
+            ghcr.io/gefyra/ig-publisher-with-snapshot-support:latest \
+            sh -c "igpublisher -ig ig.ini -tx $TX_SERVER || true"
+
+          # Prüfen ob Output erzeugt wurde
+          if [ -d "output" ] && [ "$(ls -A output)" ]; then
+            echo "IG Build erfolgreich – Output vorhanden."
+          else
+            echo "IG Build fehlgeschlagen – kein Output erzeugt."
+            exit 1
+          fi
+
+      # -----------------------------------------------------------------------
+      # 6. Aufräumen: NGINX-Proxy stoppen (falls gestartet)
+      # -----------------------------------------------------------------------
+      - name: Terminologie-Proxy stoppen
+        if: always()
+        run: |
+          docker stop nginx-proxy 2>/dev/null || true
+          docker rm nginx-proxy 2>/dev/null || true
+
+      # -----------------------------------------------------------------------
+      # 7. Dateiberechtigungen korrigieren
+      #    Docker erzeugt Dateien als root – muss für Upload als Runner-User
+      #    umgeschrieben werden.
+      # -----------------------------------------------------------------------
+      - name: Output-Berechtigungen korrigieren
+        run: sudo chown -R "$USER:$USER" output
+
+      # -----------------------------------------------------------------------
+      # 8. Branch-Name im Output speichern
+      #    Wird von einem optionalen Cleanup-Workflow genutzt um verwaiste
+      #    Branch-Deployments auf gh-pages zu erkennen und zu entfernen.
+      # -----------------------------------------------------------------------
+      - name: Branch-Metadaten speichern
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/heads/')
+        run: echo "${GITHUB_REF_NAME}" > "output/.branch-name"
+
+      # -----------------------------------------------------------------------
+      # 9. Build-Artefakte hochladen
+      #    Das IG-Output als Download in der GitHub UI verfügbar machen.
+      #    Auch bei Fehlern hochladen – so bleiben QA-Reports einsehbar.
+      # -----------------------------------------------------------------------
+      - name: Build-Artefakte hochladen
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: fhir-ig
+          path: output/
+          retention-days: 14
+
+      # -----------------------------------------------------------------------
+      # 10. Auf GitHub Pages veröffentlichen
+      #     Nur bei Push-Events (nicht bei PRs).
+      #
+      #     Deployment-Strategie:
+      #       main/master → Root-Verzeichnis auf gh-pages
+      #       Andere Branches → Unterverzeichnis mit Branch-Name
+      #
+      #     Der gh-pages Branch wird automatisch erstellt falls nicht vorhanden.
+      # -----------------------------------------------------------------------
+      - name: Auf GitHub Pages veröffentlichen
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/heads/')
+        shell: bash
+        env:
+          REPO: ${{ github.repository }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GIT_AUTHOR_NAME: github-actions[bot]
+          GIT_AUTHOR_EMAIL: 41898282+github-actions[bot]@users.noreply.github.com
+        run: |
+          set -euo pipefail
+
+          remote_url="https://x-access-token:${GITHUB_TOKEN}@github.com/${REPO}.git"
+          rm -rf gh-pages
+
+          # gh-pages Branch klonen oder neu erstellen
+          if git ls-remote --heads "${remote_url}" gh-pages | grep -q "."; then
+            git clone --depth 1 --branch gh-pages "${remote_url}" gh-pages
+          else
+            # Erstmaliges Setup: Orphan-Branch ohne Historie erstellen
+            git clone "${remote_url}" gh-pages
+            cd gh-pages
+            git config user.name "${GIT_AUTHOR_NAME}"
+            git config user.email "${GIT_AUTHOR_EMAIL}"
+            git checkout --orphan gh-pages
+            git rm -rf . >/dev/null 2>&1 || true
+            # .nojekyll verhindert Jekyll-Processing durch GitHub Pages
+            touch .nojekyll
+            git add .nojekyll
+            git commit -m "chore: gh-pages Branch initialisieren"
+            git push --set-upstream origin gh-pages
+            cd ..
+          fi
+
+          # Deployment je nach Branch
+          if [[ "${GITHUB_REF_NAME}" == "main" ]] || [[ "${GITHUB_REF_NAME}" == "master" ]]; then
+            # Main-Branch → Root (Branch-Unterverzeichnisse bleiben erhalten)
+            cd gh-pages
+            find . -maxdepth 1 \
+              ! -name '.' ! -name '.git' ! -name '.nojekyll' \
+              ! -path './[a-zA-Z0-9_-]*' \
+              -exec rm -rf {} + 2>/dev/null || true
+            cd ..
+            cp -R "output/." "gh-pages/"
+            echo "Veröffentlicht: ${GITHUB_REF_NAME} → Root"
+          else
+            # Feature-Branches → eigenes Unterverzeichnis
+            branch_dir="gh-pages/${GITHUB_REF_NAME}"
+            rm -rf "${branch_dir}"
+            mkdir -p "${branch_dir}"
+            cp -R "output/." "${branch_dir}/"
+            echo "Veröffentlicht: ${GITHUB_REF_NAME} → ${GITHUB_REF_NAME}/"
+          fi
+
+          # Änderungen committen und pushen
+          cd gh-pages
+          git config user.name "${GIT_AUTHOR_NAME}"
+          git config user.email "${GIT_AUTHOR_EMAIL}"
+          git add --all
+          if git diff --cached --quiet; then
+            echo "Keine Änderungen zum Veröffentlichen."
+            exit 0
+          fi
+          git commit -m "chore: ${GITHUB_REF_NAME} Pages aktualisieren"
+          git push origin gh-pages
+
+      # -----------------------------------------------------------------------
+      # 11. Deployment-URL in der Job-Zusammenfassung anzeigen
+      # -----------------------------------------------------------------------
+      - name: Deployment-URL anzeigen
+        id: announce_url
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/heads/')
+        shell: bash
+        run: |
+          set -eu
+          repo_owner="${GITHUB_REPOSITORY_OWNER}"
+          repo_name="${GITHUB_REPOSITORY#*/}"
+          branch="${GITHUB_REF_NAME}"
+
+          if [[ "${branch}" == "main" ]] || [[ "${branch}" == "master" ]]; then
+            url="https://${repo_owner}.github.io/${repo_name}/"
+          else
+            url="https://${repo_owner}.github.io/${repo_name}/${branch}/"
+          fi
+
+          echo "Veröffentlicht unter: ${url}"
+          printf '### Deployment\n[IG für Branch `%s` öffnen](%s)\n' \
+            "${branch}" "${url}" >> "${GITHUB_STEP_SUMMARY}"
+          echo "published_url=${url}" >> "${GITHUB_OUTPUT}"
+
+      # -----------------------------------------------------------------------
+      # 12. PR-Kommentar mit Vorschau-URL
+      #     Erstellt oder aktualisiert einen Kommentar auf dem zugehörigen PR
+      #     mit dem Link zum deployen IG. Reviewer können so Änderungen
+      #     direkt im Browser prüfen.
+      #
+      #     Verwendet einen HTML-Marker-Kommentar für Upsert-Logik:
+      #     Bei erneutem Push wird der bestehende Kommentar aktualisiert
+      #     statt einen neuen zu erstellen.
+      # -----------------------------------------------------------------------
+      - name: PR-Kommentar mit Vorschau-URL
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/heads/')
+        uses: actions/github-script@v7
+        env:
+          BRANCH_NAME: ${{ github.ref_name }}
+          PUBLISHED_URL: ${{ steps.announce_url.outputs.published_url }}
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const branch = process.env.BRANCH_NAME;
+            const url = process.env.PUBLISHED_URL;
+
+            // Marker für Upsert-Logik (erstellen oder aktualisieren)
+            const marker = '<!-- ig-publish-url -->';
+            const body = `${marker}\n### Deployment\n[IG für Branch \`${branch}\` öffnen](${url})`;
+
+            // Offenen PR für diesen Branch suchen
+            const { data: prs } = await github.rest.pulls.list({
+              owner, repo, state: 'open', per_page: 100
+            });
+            const pr = prs.find(p => p.head && p.head.ref === branch);
+            if (!pr) {
+              core.info(`Kein offener PR für Branch ${branch} gefunden.`);
+              return;
+            }
+
+            // Bestehenden Marker-Kommentar suchen
+            const { data: comments } = await github.rest.issues.listComments({
+              owner, repo, issue_number: pr.number, per_page: 100
+            });
+            const existing = comments.find(c =>
+              typeof c.body === 'string' && c.body.includes(marker)
+            );
+
+            // Aktualisieren oder neu erstellen
+            if (existing) {
+              await github.rest.issues.updateComment({
+                owner, repo, comment_id: existing.id, body
+              });
+              core.info(`PR #${pr.number}: Kommentar aktualisiert.`);
+            } else {
+              await github.rest.issues.createComment({
+                owner, repo, issue_number: pr.number, body
+              });
+              core.info(`PR #${pr.number}: Kommentar erstellt.`);
+            }
