@@ -81,4 +81,6 @@ Based on the proven workflow from [MII kerndatensatz-basis](https://github.com/m
 
 ## License
 
-Apache 2.0 — See [LICENSE](LICENSE) for details.
+Copyright © 2026 Berlin Institute of Health at Charité (BIH). All rights reserved.
+
+This template is intended for use within BIH and affiliated projects. Redistribution or use outside of BIH without explicit written permission is not permitted.
